@@ -23,6 +23,14 @@ Match rules (two stages, both need a shared phone, cross-matched Phone/Mobile ei
                     judged 'not duplicate' are not re-listed in the sheet unless they change.
   Shared lines:     a phone on more than SHARED_LINE_CAP contacts is an office switchboard, not a
                     duplicate. Those groups are skipped entirely and listed on the Shared Lines tab.
+  Stage 3 (Claude): the EMAIL door. No shared phone needed. Two contacts become a candidate pair when
+                    their emails look like one person's: the same text before the @ at a different or
+                    typo'd domain (jsmith@gmail.com / jsmith@gmail.con / jsmith@yahoo.com), or the same
+                    domain with the text before the @ one or two characters off (jsmith@ / jsmth@).
+                    First names must be equal or nickname/typo-compatible and last names compatible.
+                    Generic inboxes (info@, sales@, office@...) are ignored. Every email-door pair is
+                    scored by Claude, even exact-name ones, because there is no phone backing it up.
+  Only four fields decide a match anywhere in this script: phone, email, first name, last name.
 Primary:     the older record (by Create Date) wins. Tie -> lower Record ID.
 
 Merge behaviour (HubSpot default): the primary keeps its own value wherever both records have one,
@@ -64,6 +72,13 @@ Env vars (GitHub Secrets / Variables):
                       and never merged.
   CLAUDE_MODEL        default claude-sonnet-5-5.
   SHARED_LINE_CAP     default 5. A phone on MORE than this many contacts is a shared line: skipped.
+  APPROVAL_MODE       'auto' (default): eligible pairs merge on their own when MERGE_ENABLED is true.
+                      'sheet': nothing merges until a human types yes in the Merge Log's Approve column.
+                      In sheet mode each pair gets ONE row that stays put (no daily re-listing); the row
+                      is updated in place when it merges. A yes on a 'review' row overrides Claude.
+  MAX_CLAUDE_PAIRS    default 3000. Most NEW pairs Claude is asked about in one run (cost guard for the
+                      first run after a new door opens). The rest are logged 'review: queued' and get
+                      asked on the next run.
   CONFIDENCE_MIN      default 0.85. Scale is 0 to 1 (same as Claude's confidence). Stage 2 'yes'
                       below this is logged as 'review', not merged. Anything outside 0-1 stops the run.
 
@@ -106,6 +121,10 @@ MAX_MERGES = int(os.environ.get('MAX_MERGES', '0') or 0)                        
 ANTHROPIC_API_KEY = os.environ.get('ANTHROPIC_API_KEY', '').strip()
 CLAUDE_MODEL = os.environ.get('CLAUDE_MODEL', 'claude-sonnet-5-5')
 SHARED_LINE_CAP = int(os.environ.get('SHARED_LINE_CAP', '5') or 5)
+MAX_CLAUDE_PAIRS = int(os.environ.get('MAX_CLAUDE_PAIRS', '3000') or 3000)
+APPROVAL_MODE = os.environ.get('APPROVAL_MODE', 'auto').strip().lower()
+if APPROVAL_MODE not in ('auto', 'sheet'):
+    sys.exit(f"APPROVAL_MODE must be 'auto' or 'sheet', got {APPROVAL_MODE!r}")
 CONFIDENCE_MIN = float(os.environ.get('CONFIDENCE_MIN', '0.85') or 0.85)
 if not 0 <= CONFIDENCE_MIN <= 1:
     sys.exit(f'CONFIDENCE_MIN must be between 0 and 1 (e.g. 0.85), got {CONFIDENCE_MIN}')
@@ -119,7 +138,7 @@ HEADERS = {'Authorization': f'Bearer {HUBSPOT_TOKEN}', 'Content-Type': 'applicat
 
 # Only these properties are pulled during the full 185k-contact scan. Keeping this list short is
 # what keeps the pull fast. The Snapshot step pulls EVERY property, but only for the pairs found.
-MATCH_PROPS = ['firstname', 'lastname', 'phone', 'mobilephone', 'email', 'hubspot_owner_id', 'createdate',
+MATCH_PROPS = ['firstname', 'lastname', 'phone', 'mobilephone', 'email', 'hs_additional_emails', 'hubspot_owner_id', 'createdate',
                'hs_lastmodifieddate', 'notes_last_updated', 'num_associated_deals',
                'hs_lead_status', 'contact_type_2_0', 'sales_lead_source_2_0']
 
@@ -274,6 +293,7 @@ def make_contact(r):
         'email': p.get('email') or '',
         'owner': p.get('hubspot_owner_id') or '',
         'last_activity': p.get('notes_last_updated') or '',
+        'alt_emails': p.get('hs_additional_emails') or '',   # semicolon-separated, used by the email door
         'phone_raw': p.get('phone') or '',
         'mobile_raw': p.get('mobilephone') or '',
         'phone_keys': phone_keys(p.get('phone')),       # matching keys
@@ -310,7 +330,7 @@ def fetch_all_contacts():
     return contacts
 
 
-SEARCH_PATHS = ['/crm/objects/2026-03/contacts/search']
+SEARCH_PATHS = ['/crm/objects/2026-03/contacts/search', '/crm/v3/objects/contacts/search']
 
 
 def fetch_modified_since(since_ms):
@@ -380,6 +400,9 @@ def fetch_contacts_by_ids(ids):
 
 
 # ---- Contact cache (saved between runs by GitHub Actions) ----
+# Bump this whenever make_contact() gains or loses a field. A cache saved under a different
+# version is ignored and rebuilt with a full pull, instead of crashing on a missing key.
+CACHE_VERSION = 4
 
 def load_cache():
     """Returns (contacts dict, meta dict) or ({}, {}) if there is no usable cache."""
@@ -408,11 +431,16 @@ def load_contacts():
     stale = last_full is None or last_full == datetime.max.replace(tzinfo=timezone.utc) \
         or (now - last_full) > timedelta(days=FULL_REFRESH_DAYS)
 
-    if FORCE_FULL_PULL or not contacts or stale:
-        why = 'FORCE_FULL_PULL' if FORCE_FULL_PULL else ('no cache' if not contacts else f'cache older than {FULL_REFRESH_DAYS} days')
+    outdated = bool(contacts) and meta.get('cache_version') != CACHE_VERSION
+
+    if FORCE_FULL_PULL or not contacts or stale or outdated:
+        why = ('FORCE_FULL_PULL' if FORCE_FULL_PULL else 'no cache' if not contacts
+               else 'cache was built by an older version of the script' if outdated
+               else f'cache older than {FULL_REFRESH_DAYS} days')
         print(f'Full pull from HubSpot ({why})...')
         contacts = fetch_all_contacts()
-        meta = {'full_pull_at': now.isoformat(), 'last_sync_at': now.isoformat()}
+        meta = {'full_pull_at': now.isoformat(), 'last_sync_at': now.isoformat(),
+                'cache_version': CACHE_VERSION, 'verdicts': {} if outdated else meta.get('verdicts', {})}
     else:
         since = parse_hs_date(meta.get('last_sync_at', meta['full_pull_at'])) - timedelta(hours=1)
         print(f'Incremental pull: contacts modified since {since.isoformat()} (cache has {len(contacts)})...')
@@ -626,6 +654,42 @@ def _order(a, b, my_col, their_col):
     return a, b, my_col, their_col
 
 
+# Inboxes that belong to a company, not a person. Two strangers sharing info@ are not duplicates.
+GENERIC_LOCALS = {'info', 'sales', 'admin', 'office', 'contact', 'hello', 'support', 'team', 'mail', 'email',
+                  'accounting', 'billing', 'invoices', 'ap', 'ar', 'hr', 'jobs', 'careers', 'marketing', 'service',
+                  'customerservice', 'help', 'inquiries', 'inquiry', 'general', 'frontdesk', 'reception',
+                  'loans', 'lending', 'processing', 'closing', 'escrow', 'title', 'orders', 'noreply', 'no-reply',
+                  'donotreply', 'webmaster', 'postmaster', 'me', 'home', 'realestate', 'realtor', 'investor',
+                  'investments', 'properties', 'homes', 'management', 'manager', 'owner', 'test', 'none', 'na'}
+
+
+def email_parts(c):
+    """Every usable email on a contact (primary + additional) as (full, local, domain), lowercased.
+    Skips malformed addresses, generic inboxes, and very short locals like 'jo@' that collide by chance."""
+    out, seen = [], set()
+    raw = [c.get('email', '')] + (c.get('alt_emails', '') or '').split(';')
+    for e in raw:
+        e = (e or '').strip().lower()
+        if not e or e in seen or e.count('@') != 1:
+            continue
+        seen.add(e)
+        local, domain = e.split('@')
+        if len(local) < 4 or not domain or local in GENERIC_LOCALS:
+            continue
+        out.append((e, local, domain))
+    return out
+
+
+def names_ok_for_email_door(a, b):
+    """Email-door name gate: both need a first name; first names equal or nickname/typo-compatible;
+    last names compatible (same, one blank, or one letter off)."""
+    if not a['first'] or not b['first']:
+        return False
+    if a['first'] != b['first'] and not names_plausible(a['first'], b['first']):
+        return False
+    return last_names_compatible(a.get('last', ''), b.get('last', ''))
+
+
 def find_pairs(contacts):
     """Returns (pairs, shared_lines).
     pairs: list of dicts {primary, secondary, phone, how, stage} where stage is 1 (exact first name,
@@ -681,6 +745,49 @@ def find_pairs(contacts):
                 pairs[key] = {'primary': a, 'secondary': b, 'phone': format_phone(k),
                               'how': f'{mc} vs {tc}', 'stage': stage}
 
+    # ------------------------------------------------------------------
+    # EMAIL DOOR (stage 3). Runs after the phone door; a pair already found by phone is left alone.
+    # Two indexes, both built from every contact:
+    #   by_local:        text before the @            -> contacts   (catches other/typo'd domains)
+    #   by_domain_last:  (domain, cleaned last name)  -> contacts   (catches typos before the @)
+    # ------------------------------------------------------------------
+    by_local, by_domain_last = {}, {}
+    parts_of = {}
+    for c in contacts:
+        ps = email_parts(c)
+        parts_of[c['id']] = ps
+        for full, local, domain in ps:
+            by_local.setdefault(local, []).append((c, full))
+            if c.get('last'):
+                by_domain_last.setdefault((domain, c['last']), []).append((c, full, local))
+    # A local part on a crowd of contacts (john@ at 40 domains) is a common word, not a person.
+    for k in [k for k, v in by_local.items() if len({e[0]['id'] for e in v}) > SHARED_LINE_CAP]:
+        del by_local[k]
+
+    email_pairs = 0
+    for c in candidates:
+        for full, local, domain in parts_of.get(c['id'], []):
+            hits = []
+            # (a) same text before the @, different domain
+            for other, ofull in by_local.get(local, []):
+                if other['id'] != c['id'] and ofull != full:
+                    hits.append((other, ofull, 'same name before @'))
+            # (b) same domain + same last name, text before the @ one or two characters off
+            if c.get('last') and len(local) >= 5:
+                for other, ofull, olocal in by_domain_last.get((domain, c['last']), []):
+                    if other['id'] != c['id'] and olocal != local and abs(len(olocal) - len(local)) <= 2 \
+                            and _edit_distance(local, olocal) <= 2:
+                        hits.append((other, ofull, 'near-identical email'))
+            for other, ofull, why in hits:
+                key = tuple(sorted((c['id'], other['id'])))
+                if key in pairs or not names_ok_for_email_door(c, other):
+                    continue
+                a, b, mine_e, theirs_e = _order(c, other, full, ofull)
+                pairs[key] = {'primary': a, 'secondary': b, 'phone': f'{mine_e} / {theirs_e}',
+                              'how': f'Email: {why}', 'stage': 3}
+                email_pairs += 1
+    print(f'  email door added {email_pairs} candidate pairs')
+
     # Oldest primaries first. If A<-B and A<-C both exist, A gets both merges in order. If B<-C also
     # exists, by the time we reach it B is already gone and main() redirects C into the survivor.
     ordered = sorted(pairs.values(), key=lambda p: (parse_hs_date(p['primary']['created']), int(p['primary']['id'])))
@@ -693,33 +800,48 @@ def find_pairs(contacts):
 # It never touches HubSpot and never overrides the CF1 rules in section 6.
 # =====================================================================
 
-JUDGE_SYSTEM = JUDGE_SYSTEM = """You are deduplicating contacts in a CRM for a private real estate lender. You will be shown pairs of
-contact records that ALREADY share a phone number and have the same or compatible last name, but have
-similar first names. For each pair decide whether the two records are the SAME PERSON entered twice,
-or two different people (spouses, siblings, coworkers, a parent and child, an assistant) who share a number.
+JUDGE_SYSTEM = """You are deduplicating a CRM for a private real estate lender. You will be shown pairs of
+contact records that code has already flagged as possible duplicates. Each pair came in through one of
+two doors, named in its header:
+  PHONE door: the two records share a phone number and have compatible last names, but different first names.
+  EMAIL door: the two records do NOT share a phone. Their emails look related (same text before the @ at a
+              different or typo'd domain, or the same domain with a one or two character difference) and
+              their names are equal or compatible.
+For each pair decide whether the two records are the SAME PERSON entered twice, or two different people
+(spouses, siblings, coworkers, a parent and child, an assistant), and give a similarity score from 0 to 1.
 
-Start from "probably the same person": a shared phone plus the same last name plus first names that are
-nicknames, abbreviations, typos or misspellings of each other (Ben/Benjamin, Mike/Michael, Rober/Robert,
-Jon/Jonathan, Samatha/Samantha) is strong evidence on its own. Matching or similar emails, the same
-company, or the same lead source make it stronger.
+Only four things are evidence: phone, email, first name, last name.
+
+How to score:
+  0.95+   everything lines up: name variant or exact name, and the shared phone or the related emails
+          clearly belong to one person (jsmith@gmail.com / jsmith@gmail.con, john.smith@ / john.smith@).
+  0.90+   strong: nickname, abbreviation, typo or misspelling of the first name (Ben/Benjamin, Mike/Michael,
+          Rober/Robert, Samatha/Samantha) with the same last name and a shared phone; or the same full name
+          with a personal-looking email at two different domains.
+  0.70-0.89  probably the same person but one thing is off or thin: a common first-initial-lastname email
+          (jsmith@) at two unrelated company domains with nothing else connecting them; a last name one
+          letter off; an EMAIL door pair where the text before the @ is a common word or a role.
+  below 0.70  likely different people.
 
 Things that do NOT count against a match:
-  - different contact owners (that's just who the lead was assigned to)
-  - different lead status, contact type, deal counts, or create dates (one record is older, that's normal)
-  - one record having a second phone or mobile number the other doesn't (people have a work line and a cell,
-    and change cells). Treat this as neutral unless there are other signs of two people.
+  - different contact owners, lead status, contact type, lead source, deal counts, or create dates
+  - one record having a second phone or mobile number the other doesn't (work line and cell, or a new cell)
+  - one record missing an email or a phone entirely
 
 Things that DO count against a match:
   - first names that are genuinely different people's names, not nickname or spelling variants
     (Mike vs Michelle, Luis vs Lucas, Chris vs Christine)
-  - emails that look like two different people (two different first names at the same domain, e.g.
-    ben.smith@ and jen.smith@)
-  - an explicit cue of a relationship (Jr/Sr, "wife", "assistant", a company that lists two principals)
+  - emails that look like two different people (ben.smith@ and jen.smith@ at the same domain)
+  - EMAIL door only: both records have a phone number and the numbers are completely different AND the
+    email text before the @ is short or generic. Two different phones with a distinctive personal email
+    (firstname.lastname or a unique handle) is still fine.
+  - an explicit cue of a relationship (Jr/Sr, "wife", "assistant")
+
+A wrong merge cannot be undone, so on the EMAIL door be a notch stricter than on the PHONE door.
 
 Answer with ONLY a JSON array, one object per pair, in the same order, no prose and no code fences:
 [{"pair": 1, "same_person": true, "confidence": 0.95, "reason": "one short sentence"}, ...]
-confidence is 0 to 1. Use 0.9 or above when the name variant and last name line up and nothing on the
-"counts against" list is present. Go lower only when something on that list is present."""
+confidence is the 0 to 1 similarity score described above."""
 
 
 def _record_block(label, c):
@@ -745,7 +867,10 @@ def claude_judge(pairs, batch_size=10):
         batch = pairs[i:i + batch_size]
         lines = []
         for n, p in enumerate(batch, 1):
-            lines.append(f"PAIR {n} (shared number {p['phone']}, {p['how']})")
+            if p['stage'] == 3:
+                lines.append(f"PAIR {n} (EMAIL door, {p['how']}: {p['phone']})")
+            else:
+                lines.append(f"PAIR {n} (PHONE door, shared number {p['phone']}, {p['how']})")
             lines.append(_record_block('  A', p['primary']))
             lines.append(_record_block('  B', p['secondary']))
         body = {'model': CLAUDE_MODEL, 'max_tokens': 200 * len(batch), 'system': JUDGE_SYSTEM,
@@ -873,6 +998,14 @@ def judge_with_memory(stage2, verdicts):
         else:
             p['cached'] = False
             to_ask.append((p, key, sig))
+    # Cost guard: only the first MAX_CLAUDE_PAIRS new pairs are asked this run; the rest wait.
+    queued = to_ask[MAX_CLAUDE_PAIRS:]
+    to_ask = to_ask[:MAX_CLAUDE_PAIRS]
+    for p, key, sig in queued:
+        p['verdict'], p['confidence'], p['reason'] = 'review', '', 'queued: will be scored on the next run'
+        p['decided_by'] = 'claude (queued)'
+    if queued:
+        print(f'  {len(queued)} pairs over MAX_CLAUDE_PAIRS={MAX_CLAUDE_PAIRS}, queued for the next run')
     if to_ask:
         claude_judge([t[0] for t in to_ask])
         for p, key, sig in to_ask:
@@ -899,7 +1032,7 @@ LOG_HEADER = ['Run', 'Status', 'Primary ID', 'Secondary ID', 'First Name', 'Matc
               'Primary Lead Source', 'Primary Phone', 'Primary Mobile',
               'Secondary Last Name', 'Secondary Created', 'Secondary Deals', 'Secondary Lead Status',
               'Secondary Contact Type', 'Secondary Lead Source', 'Secondary Phone', 'Secondary Mobile',
-              'Primary Link', 'Secondary Link']
+              'Primary Link', 'Secondary Link', 'Approve']
 SNAP_FIXED = ['Run', 'Record ID', 'Role', 'Pair', 'Deal IDs', 'Company IDs']   # Snapshot's first 6 columns; every property follows
 SHARED_HEADER = ['Run', 'Phone', 'Contact Count', 'Record IDs', 'Names']
 
@@ -928,6 +1061,43 @@ def get_or_create_tab(sh, title, header):
         ws.append_row(header, value_input_option='RAW')
         ws.freeze(rows=1)
     return ws
+
+
+APPROVE_WORDS = {'yes', 'y', 'merge', 'approve', 'approved', 'x', 'true'}
+
+
+def read_log_rows(ws):
+    """Reads the Merge Log once. Returns ({pair_key: {'row': n, 'status': s, 'approve': bool}}, col_index).
+    pair_key is 'primaryId-secondaryId'. Also makes sure the Approve column exists in the header."""
+    values = ws.get_all_values()
+    if not values:
+        return {}, {}
+    header = values[0]
+    if 'Approve' not in header:
+        header = header + ['Approve']
+        ws.update_cell(1, len(header), 'Approve')
+    col = {h: i for i, h in enumerate(header)}
+    rows = {}
+    for n, r in enumerate(values[1:], start=2):
+        get = lambda name: r[col[name]].strip() if name in col and col[name] < len(r) else ''
+        pid, sid = get('Primary ID'), get('Secondary ID')
+        if not pid or not sid:
+            continue
+        key = f'{pid}-{sid}'
+        rows[key] = {'row': n, 'status': get('Status').lower(), 'approve': get('Approve').lower() in APPROVE_WORDS}
+    return rows, col
+
+
+def update_log_rows(ws, col, updates):
+    """updates: list of (row_number, {column_name: value}). Writes them in one batch."""
+    from gspread.utils import rowcol_to_a1
+    batch = []
+    for row_n, fields in updates:
+        for name, val in fields.items():
+            if name in col:
+                batch.append({'range': rowcol_to_a1(row_n, col[name] + 1), 'values': [[val]]})
+    if batch:
+        ws.batch_update(batch, value_input_option='RAW')
 
 
 def record_link(cid):
@@ -988,7 +1158,8 @@ def main():
     # One line at the top of every Actions log so you can see which settings this run used.
     print(f'Run {RUN_ID} | MERGE_ENABLED={MERGE_ENABLED} | LOOKBACK_DAYS={LOOKBACK_DAYS}'
           f' | ONLY_IDS={sorted(ONLY_IDS) or "-"} | MAX_MERGES={MAX_MERGES or "-"}'
-          f' | SHARED_LINE_CAP={SHARED_LINE_CAP} | CONFIDENCE_MIN={CONFIDENCE_MIN} | CLAUDE={"on" if ANTHROPIC_API_KEY else "off"}')
+          f' | SHARED_LINE_CAP={SHARED_LINE_CAP} | CONFIDENCE_MIN={CONFIDENCE_MIN} | CLAUDE={"on" if ANTHROPIC_API_KEY else "off"}'
+          f' | APPROVAL_MODE={APPROVAL_MODE}')
 
     # ---------------------------------------------------------------
     # STEP 1: Google Sheets connection
@@ -1028,7 +1199,10 @@ def main():
     contacts = list(contacts_by_id.values())
     pairs, shared_lines = find_pairs(contacts)
     s1 = sum(1 for p in pairs if p['stage'] == 1)
-    print(f'{len(pairs)} candidate pairs: {s1} stage 1 (exact name), {len(pairs) - s1} stage 2 (needs Claude)')
+    s2 = sum(1 for p in pairs if p['stage'] == 2)
+    s3 = sum(1 for p in pairs if p['stage'] == 3)
+    print(f'{len(pairs)} candidate pairs: {s1} stage 1 (phone + exact name, code), '
+          f'{s2} stage 2 (phone + similar name, Claude), {s3} stage 3 (email door, Claude)')
     if ONLY_IDS:
         # Testing: keep only pairs that touch one of the listed Record IDs.
         pairs = [p for p in pairs if p['primary']['id'] in ONLY_IDS or p['secondary']['id'] in ONLY_IDS]
@@ -1061,11 +1235,11 @@ def main():
             p['verdict'], p['confidence'], p['reason'], p['decided_by'] = 'yes', 1.0, 'exact first name + shared phone', 'code'
         else:
             p['decided_by'] = 'claude'
-    stage2 = [p for p in pairs if p['stage'] == 2]
+    stage2 = [p for p in pairs if p['stage'] in (2, 3)]   # everything Claude judges
     if stage2:
         verdicts = cache_meta.setdefault('verdicts', {})
         asked, reused = judge_with_memory(stage2, verdicts)
-        print(f'Stage 2: {reused} verdicts reused from memory, {asked} asked to Claude ({CLAUDE_MODEL})')
+        print(f'Claude: {reused} verdicts reused from memory, {asked} asked ({CLAUDE_MODEL})')
         v = {}
         for p in stage2:
             v[p['verdict']] = v.get(p['verdict'], 0) + 1
@@ -1079,6 +1253,19 @@ def main():
 
     # Pairs Claude already said 'no' to on an earlier run stay out of the sheet unless something changed.
     pairs = [p for p in pairs if not (p.get('cached') and p['verdict'] == 'no')]
+
+    # ---------------------------------------------------------------
+    # STEP 3c: Approval mode. Read the Merge Log so we know which pairs already have a row,
+    # which are approved, and which already merged.
+    # ---------------------------------------------------------------
+    sheet_rows, log_col = ({}, {})
+    if APPROVAL_MODE == 'sheet':
+        sheet_rows, log_col = read_log_rows(log_ws)
+        for p in pairs:
+            key = f"{p['primary']['id']}-{p['secondary']['id']}"
+            p['sheet'] = sheet_rows.get(key)
+        approved = sum(1 for p in pairs if p['sheet'] and p['sheet']['approve'] and p['sheet']['status'] != 'merged')
+        print(f'Approval mode: {len(sheet_rows)} rows in the log, {approved} approved and waiting')
 
     # ---------------------------------------------------------------
     # STEP 4: Guideline changes
@@ -1109,7 +1296,10 @@ def main():
     # ---------------------------------------------------------------
     roles = {}
     for p in pairs:
-        if p['verdict'] != 'yes':
+        if APPROVAL_MODE == 'sheet':
+            if not (p.get('sheet') and p['sheet']['approve'] and p['sheet']['status'] != 'merged'):
+                continue                            # only approved rows are about to merge
+        elif p['verdict'] != 'yes':
             continue                                # 'no' and 'review' pairs are not going to merge; no backup needed
         pair = f"{p['primary']['id']} <- {p['secondary']['id']}"
         roles[p['primary']['id']] = ('primary', pair)
@@ -1153,17 +1343,34 @@ def main():
         prim, sec = p['primary']['id'], p['secondary']['id']
         p['new_id'] = ''
 
-        # Only a 'yes' can merge. 'no' = Claude says different people. 'review' = not sure enough.
-        if p['verdict'] == 'no':
-            p['status'], p['result'] = 'not duplicate', 'Claude: different people'
-            continue
-        if p['verdict'] == 'review':
-            p['status'], p['result'] = 'review', f'Claude said yes at {p["confidence"]}, below CONFIDENCE_MIN {CONFIDENCE_MIN}' \
-                if p['confidence'] != '' else 'review: no usable answer from Claude'
-            continue
+        if APPROVAL_MODE == 'sheet':
+            sr = p.get('sheet')
+            if sr and sr['status'] == 'merged':
+                p['status'], p['result'] = 'merged', 'already merged (per sheet)'
+                continue
+            if not (sr and sr['approve']):
+                # Not approved yet: label it so it lands in (or stays in) the sheet for a human.
+                if p['verdict'] == 'no':
+                    p['status'], p['result'] = 'not duplicate', 'Claude: different people'
+                elif p['verdict'] == 'review':
+                    p['status'], p['result'] = 'review', f'Claude said yes at {p["confidence"]}, below CONFIDENCE_MIN {CONFIDENCE_MIN}' \
+                        if p['confidence'] != '' else 'review: no usable answer from Claude'
+                else:
+                    p['status'], p['result'] = 'proposed', 'waiting for Approve = yes in the sheet'
+                continue
+            # Approved by a human: falls through to the merge below, whatever Claude said.
+        else:
+            # Only a 'yes' can merge. 'no' = Claude says different people. 'review' = not sure enough.
+            if p['verdict'] == 'no':
+                p['status'], p['result'] = 'not duplicate', 'Claude: different people'
+                continue
+            if p['verdict'] == 'review':
+                p['status'], p['result'] = 'review', f'Claude said yes at {p["confidence"]}, below CONFIDENCE_MIN {CONFIDENCE_MIN}' \
+                    if p['confidence'] != '' else 'review: no usable answer from Claude'
+                continue
         # Switch is off: don't touch HubSpot, just label the row and move on.
         if not MERGE_ENABLED:
-            p['status'], p['result'] = 'proposed', 'MERGE_ENABLED is off'
+            p['status'], p['result'] = 'proposed', 'MERGE_ENABLED is off' + (' (approved, will merge once it is on)' if APPROVAL_MODE == 'sheet' else '')
             continue
         # Testing cap reached: log the rest as proposed.
         if MAX_MERGES and merges_done >= MAX_MERGES:
@@ -1235,8 +1442,19 @@ def main():
     # and are only filled in on rows that actually merged.
     # ---------------------------------------------------------------
     log_rows = []
+    updates = []
     for p in pairs:
         a, b = p['primary'], p['secondary']
+        if APPROVAL_MODE == 'sheet' and p.get('sheet'):
+            # Row already exists: update it in place instead of appending a copy.
+            if p['sheet']['status'] != p['status'] or p['status'] in ('merged', 'failed'):
+                updates.append((p['sheet']['row'], {
+                    'Run': RUN_ID, 'Status': p['status'], 'Merge Result': p['result'],
+                    'Resulting ID': p['new_id'], 'Resulting Link': record_link(p['new_id']) if p['new_id'] else '',
+                    'Decided By': p['decided_by'], 'Confidence': p['confidence'], 'Reason': p['reason'],
+                    'Primary Changes': p['changes_text'],
+                }))
+            continue
         log_rows.append([
             RUN_ID, p['status'], a['id'], b['id'],
             a['first_raw'] if p['stage'] == 1 else f"{a['first_raw']} / {b['first_raw']}", p['phone'], p['how'],
@@ -1246,10 +1464,13 @@ def main():
             a['phone_raw'], a['mobile_raw'],
             b['last_raw'], b['created'], b['deals'], b['lead_status'], b['contact_type'], b['lead_source'],
             b['phone_raw'], b['mobile_raw'],
-            record_link(a['id']), record_link(b['id']),
+            record_link(a['id']), record_link(b['id']), '',
         ])
     # value_input_option='RAW' = store exactly what we send, so IDs stay text and dates stay strings.
     append_chunked(log_ws, log_rows)
+    if updates:
+        update_log_rows(log_ws, log_col, updates)
+        print(f'Updated {len(updates)} existing rows in {LOG_TAB}')
 
     # Final tally for the Actions log, e.g. {'merged': 41, 'skipped': 3, 'failed': 1}
     counts = {}
