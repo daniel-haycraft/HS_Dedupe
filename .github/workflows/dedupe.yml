@@ -57,7 +57,7 @@ jobs:
           MAX_MERGES: ${{ github.event.inputs.max_merges || '0' }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           SHARED_LINE_CAP: ${{ vars.SHARED_LINE_CAP || '5' }}
-          CONFIDENCE_MIN: ${{ vars.CONFIDENCE_MIN || '0.90' }}
+          CONFIDENCE_MIN: ${{ vars.CONFIDENCE_MIN || '0.88' }}
           NAME_MAX_SAME: ${{ vars.NAME_MAX_SAME || '3' }}
 
       # Save the updated cache for the next run. if: always() so a failed merge step
