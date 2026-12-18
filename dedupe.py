@@ -30,6 +30,21 @@ Match rules (two stages, both need a shared phone, cross-matched Phone/Mobile ei
                     First names must be equal or nickname/typo-compatible and last names compatible.
                     Generic inboxes (info@, sales@, office@...) are ignored. Every email-door pair is
                     scored by Claude, even exact-name ones, because there is no phone backing it up.
+  Stage 4 (Claude): the NAME door. For two contacts with the exact same first AND last name that the
+                    phone and email doors did not pair. Three types, each can be switched off in NAME_TYPES:
+                      phone_typo    phones are one digit apart, or two neighbouring digits are swapped
+                      emails_named  both have an email and both emails carry the person's name
+                                    (jramos@nexamortgage.com / jesusramosv92@gmail.com)
+                      thin          one record has no email or no phone, so there is nothing to compare
+                    Guard for emails_named and thin: the full name must be on NAME_MAX_SAME contacts or
+                    fewer in the whole CRM (default 2), so common names never pair on name alone.
+                    Records whose email is a system address (ticket, relay, placeholder) are skipped.
+  Stage 5 (code):   BLANK records. A contact with no email and no phone at all is merged into the contact
+                    with the exact same full name, but only when exactly ONE contact with that name has
+                    contact info. The contact with the info is always the keeper. No Claude: there is
+                    nothing on a blank to compare. Blanks that cannot be merged (two or more real contacts
+                    share the name, or none does) and system records are listed on the Possible Deletions
+                    tab, rewritten every run. The script never deletes anything.
   Only four fields decide a match anywhere in this script: phone, email, first name, last name.
 Primary:     the older record (by Create Date) wins. Tie -> lower Record ID.
 
@@ -79,6 +94,8 @@ Env vars (GitHub Secrets / Variables):
   MAX_CLAUDE_PAIRS    default 3000. Most NEW pairs Claude is asked about in one run (cost guard for the
                       first run after a new door opens). The rest are logged 'review: queued' and get
                       asked on the next run.
+  NAME_MAX_SAME       default 2. Name door guard: most contacts in the whole CRM that may share a full
+                      name for the emails_named and thin types to apply. 0 turns the name door off.
   CONFIDENCE_MIN      default 0.85. Scale is 0 to 1 (same as Claude's confidence). Stage 2 'yes'
                       below this is logged as 'review', not merged. Anything outside 0-1 stops the run.
 
@@ -88,6 +105,7 @@ modified since the last run (fast), applies them on top of the saved copy, and s
 After a merge, the retired IDs are removed from the copy and the surviving record is pulled fresh.
 """
 
+import collections
 import gzip      # the contact cache is gzipped json
 import json      # parsing the Google credentials JSON string
 import os        # reading env vars (the GitHub secrets land here)
@@ -122,6 +140,10 @@ ANTHROPIC_API_KEY = os.environ.get('ANTHROPIC_API_KEY', '').strip()
 CLAUDE_MODEL = os.environ.get('CLAUDE_MODEL', 'claude-sonnet-5-5')
 SHARED_LINE_CAP = int(os.environ.get('SHARED_LINE_CAP', '5') or 5)
 MAX_CLAUDE_PAIRS = int(os.environ.get('MAX_CLAUDE_PAIRS', '3000') or 3000)
+NAME_MAX_SAME = int(os.environ.get('NAME_MAX_SAME', '2') or 0)      # name door guard, 0 = door off
+# Which name-door types are live. Remove one to switch it off. 'emails_partial' (both emails show only
+# part of the name, e.g. gina@flipbuddy.com / ginamielke4@gmail.com) is built but NOT on by default.
+NAME_TYPES = {'phone_typo', 'emails_named', 'thin'}
 APPROVAL_MODE = os.environ.get('APPROVAL_MODE', 'auto').strip().lower()
 if APPROVAL_MODE not in ('auto', 'sheet'):
     sys.exit(f"APPROVAL_MODE must be 'auto' or 'sheet', got {APPROVAL_MODE!r}")
@@ -132,6 +154,7 @@ if not 0 <= CONFIDENCE_MIN <= 1:
 LOG_TAB = 'Merge Log'
 SNAPSHOT_TAB = 'Snapshot'
 SHARED_TAB = 'Shared Lines'
+DELETE_TAB = 'Possible Deletions'
 
 HS = 'https://api.hubapi.com'
 HEADERS = {'Authorization': f'Bearer {HUBSPOT_TOKEN}', 'Content-Type': 'application/json'}
@@ -681,17 +704,111 @@ def email_parts(c):
 
 
 def names_ok_for_email_door(a, b):
-    """Email-door name gate: both need a first name; first names equal or nickname/typo-compatible;
-    last names compatible (same, one blank, or one letter off)."""
+    """Email-door name gate: both need a first name, and last names must be compatible (same, one blank,
+    or one letter off). First names must be equal or nickname/typo-compatible, UNLESS the last names are
+    exactly the same: then Claude decides (Bernie / Bernardino Romos)."""
     if not a['first'] or not b['first']:
         return False
-    if a['first'] != b['first'] and not names_plausible(a['first'], b['first']):
-        return False
+    same_last = bool(a.get('last')) and a.get('last') == b.get('last')
+    if a['first'] != b['first'] and not names_plausible(a['first'], b['first']) and not same_last:
+        return False                                # first names unrelated and no shared last name
     return last_names_compatible(a.get('last', ''), b.get('last', ''))
 
 
+# Email domains that belong to a system, not a person. Contacts on these are left out of the name door.
+SYSTEM_DOMAINS = ('hubspot.com', 'messages.spurams.com', 'virtru.com', 'outbound.qualia.com',
+                  'notifications.janover.tech', 'reply.github.com')
+ORG_WORDS = re.compile(r'\b(llc|inc|corp|company|group|title|escrow|lender|lending|capital|realty|properties|holdings|trust)\b\.?')
+
+
+def _letters(s):
+    return re.sub(r'[^a-z]', '', (s or '').lower())
+
+
+def is_system_contact(c):
+    """True for records that are not a person: system email domains, or a company in the name fields."""
+    emails = [c.get('email', '')] + (c.get('alt_emails', '') or '').split(';')
+    for e in emails:
+        e = (e or '').strip().lower()
+        if '@' in e and e.rsplit('@', 1)[1].endswith(SYSTEM_DOMAINS):
+            return True
+    return bool(ORG_WORDS.search(f"{c.get('first', '')} {c.get('last', '')}"))
+
+
+PLACEHOLDER_NAMES = {'unknown', 'test', 'na', 'none', 'null', 'noname', 'firstname', 'lastname', 'customer', 'guest'}
+
+
+def _to_int(v):
+    try:
+        return int(float(v or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def is_blank_contact(c):
+    """No way to reach this person: no email (primary or additional) and nothing in Phone or Mobile."""
+    if (c.get('email') or '').strip() or (c.get('alt_emails') or '').strip():
+        return False
+    return not (c.get('phone_raw') or '').strip() and not (c.get('mobile_raw') or '').strip()
+
+
+def phones_one_off(a, b):
+    """Two 10-digit keys that are one typo apart: one digit different, or two neighbours swapped."""
+    if len(a) != len(b) or a == b:
+        return False
+    diff = [i for i in range(len(a)) if a[i] != b[i]]
+    if len(diff) == 1:
+        return True
+    return len(diff) == 2 and diff[1] == diff[0] + 1 and a[diff[0]] == b[diff[1]] and a[diff[1]] == b[diff[0]]
+
+
+def email_carries_name(email, first, last, strict=True):
+    """Does this email belong, by its look, to a person with this name?
+    strict: the last name (4+ letters) is in the address, or first initial + last name, or the first name
+            plus the last initial.   jramos@ / jesusramosv92@ / jesus.r@ for Jesus Ramos
+    loose:  any trace: the first name alone also counts.   gina@flipbuddy.com for Gina Mielke"""
+    e = (email or '').strip().lower()
+    if e.count('@') != 1:
+        return False
+    local, dom = e.split('@')
+    local, dom, f, l = _letters(local), _letters(dom.split('.')[0]), _letters(first), _letters(last)
+    if l and len(l) >= 4 and (l in local or l in dom):
+        return True
+    if f and l and (f[0] + l) in local:
+        return True
+    if f and len(f) >= 4 and f in local and l and l[0] in local.replace(f, '', 1):
+        return True
+    if not strict and f and len(f) >= 3 and f in local:
+        return True
+    return False
+
+
+def name_door_type(a, b):
+    """Which name-door type a same-name pair is, or '' if none applies. Called only for pairs the phone
+    and email doors did not already pair, so the two never share a phone or a look-alike email here."""
+    ka = a['phone_keys'] + a['mobile_keys']
+    kb = b['phone_keys'] + b['mobile_keys']
+    if ka and kb and any(phones_one_off(x, y) for x in ka for y in kb):
+        return 'phone_typo'
+    ea, eb = (a.get('email') or '').strip(), (b.get('email') or '').strip()
+    if ea and eb:
+        if email_carries_name(ea, a['first'], a['last']) and email_carries_name(eb, b['first'], b['last']):
+            return 'emails_named'
+        if email_carries_name(ea, a['first'], a['last'], strict=False) and email_carries_name(eb, b['first'], b['last'], strict=False):
+            return 'emails_partial'
+        return ''                                   # two emails, one shows no trace of the name: leave alone
+    if not ea or not eb or not ka or not kb:
+        return 'thin'
+    return ''
+
+
+NAME_HOW = {'phone_typo': 'Name: phone one digit off', 'emails_named': 'Name: both emails carry the name',
+            'emails_partial': 'Name: both emails show part of the name', 'thin': 'Name: one record is thin'}
+
+
 def find_pairs(contacts):
-    """Returns (pairs, shared_lines).
+    """Returns (pairs, shared_lines, deletions).
+    deletions: list of (contact, reason) for blank and system records nothing can be merged into.
     pairs: list of dicts {primary, secondary, phone, how, stage} where stage is 1 (exact first name,
            decided in code) or 2 (plausible first name, needs Claude).
     shared_lines: list of (phone, [contacts]) for numbers on more than SHARED_LINE_CAP contacts.
@@ -735,7 +852,8 @@ def find_pairs(contacts):
                 if c['first'] and c['first'] == other['first']:
                     stage = 1
                 # Stage 2: first names differ but plausibly the same person, and last names agree.
-                elif names_plausible(c['first'], other['first']) and last_names_compatible(c['last'], other['last']):
+                elif (names_plausible(c['first'], other['first']) and last_names_compatible(c['last'], other['last'])) \
+                        or (c['first'] and other['first'] and c['last'] and c['last'] == other['last']):
                     stage = 2
                 else:
                     continue
@@ -754,6 +872,8 @@ def find_pairs(contacts):
     by_local, by_domain_last = {}, {}
     parts_of = {}
     for c in contacts:
+        if is_system_contact(c):                    # ticket / relay / placeholder records are not people
+            continue
         ps = email_parts(c)
         parts_of[c['id']] = ps
         for full, local, domain in ps:
@@ -788,10 +908,91 @@ def find_pairs(contacts):
                 email_pairs += 1
     print(f'  email door added {email_pairs} candidate pairs')
 
+    # ------------------------------------------------------------------
+    # BLANK RECORDS (stage 5, decided by code). A contact with no email and no phone is merged into
+    # the contact with the exact same full name, only when exactly one contact with that name has
+    # contact info. That contact is always the keeper, whichever record is older.
+    # Blanks that can't be merged, and system records, go on the Possible Deletions list.
+    # ------------------------------------------------------------------
+    deletions = []
+    blank_pairs = 0
+    recent_ids = {c['id'] for c in candidates}
+    groups = {}
+    for c in contacts:
+        if is_system_contact(c):
+            deletions.append((c, 'system record (ticket relay, placeholder or company name)'))
+            continue
+        if c['first'] and c.get('last') and c['first'] not in PLACEHOLDER_NAMES and c['last'] not in PLACEHOLDER_NAMES:
+            groups.setdefault((c['first'], c['last']), []).append(c)
+        elif is_blank_contact(c):
+            deletions.append((c, 'blank record with no usable name'))
+    for group in groups.values():
+        blanks = [c for c in group if is_blank_contact(c)]
+        if not blanks:
+            continue
+        real = [c for c in group if not is_blank_contact(c)]
+        if len(real) != 1 or len(group) > 10:
+            why = ('blank, no contact with this name has contact info' if not real else
+                   f'blank, {len(real)} contacts with this name have contact info' if len(real) > 1 else
+                   'blank, more than 10 records carry this name')
+            deletions.extend((c, why) for c in blanks)
+            continue
+        keeper = real[0]
+        for blank in blanks:
+            if keeper['id'] not in recent_ids and blank['id'] not in recent_ids:
+                continue
+            key = tuple(sorted((keeper['id'], blank['id'])))
+            if key in pairs:
+                continue
+            pairs[key] = {'primary': keeper, 'secondary': blank, 'phone': 'blank record', 'stage': 5,
+                          'how': f'Blank: only contact named this with info ({len(blanks)} blank)'}
+            blank_pairs += 1
+    print(f'  blank rule added {blank_pairs} pairs, {len(deletions)} records listed as possible deletions')
+
+    # ------------------------------------------------------------------
+    # NAME DOOR (stage 4). Runs last; a pair already found by phone or email is left alone.
+    # Groups every contact by exact (first, last). phone_typo applies inside any small group.
+    # emails_named / thin / emails_partial only apply when the whole CRM has NAME_MAX_SAME or fewer
+    # contacts with that full name, so two different Ashley Smiths are never paired on the name alone.
+    # ------------------------------------------------------------------
+    name_pairs = collections.Counter()
+    if NAME_MAX_SAME > 0 and NAME_TYPES:
+        by_name = {}
+        for c in contacts:
+            if c['first'] and c.get('last') and len(c['last']) >= 2 and not is_system_contact(c):
+                by_name.setdefault((c['first'], c['last']), []).append(c)
+        recent = {c['id'] for c in candidates}
+        for (first, last), group in by_name.items():
+            n = len(group)
+            if n < 2 or n > 10:                     # 10+ records on one name is a placeholder, not a person
+                continue
+            for i in range(n):
+                for j in range(i + 1, n):
+                    a, b = group[i], group[j]
+                    if a['id'] not in recent and b['id'] not in recent:
+                        continue
+                    key = tuple(sorted((a['id'], b['id'])))
+                    if key in pairs:
+                        continue
+                    kind = name_door_type(a, b)
+                    if not kind or kind not in NAME_TYPES:
+                        continue
+                    if kind != 'phone_typo' and n > NAME_MAX_SAME:
+                        continue
+                    pa, pb, _, _ = _order(a, b, '', '')
+                    if kind == 'phone_typo':
+                        shown = f"{format_phone((pa['phone_keys'] + pa['mobile_keys'])[0])} / {format_phone((pb['phone_keys'] + pb['mobile_keys'])[0])}"
+                    else:
+                        shown = f'name only ({n} in CRM)'
+                    pairs[key] = {'primary': pa, 'secondary': pb, 'phone': shown, 'how': NAME_HOW[kind],
+                                  'stage': 4, 'name_count': n}
+                    name_pairs[kind] += 1
+    print(f'  name door added {sum(name_pairs.values())} candidate pairs {dict(name_pairs)}')
+
     # Oldest primaries first. If A<-B and A<-C both exist, A gets both merges in order. If B<-C also
     # exists, by the time we reach it B is already gone and main() redirects C into the survivor.
     ordered = sorted(pairs.values(), key=lambda p: (parse_hs_date(p['primary']['created']), int(p['primary']['id'])))
-    return ordered, shared_lines
+    return ordered, shared_lines, deletions
 
 
 # =====================================================================
@@ -802,13 +1003,17 @@ def find_pairs(contacts):
 
 JUDGE_SYSTEM = """You are deduplicating a CRM for a private real estate lender. You will be shown pairs of
 contact records that code has already flagged as possible duplicates. Each pair came in through one of
-two doors, named in its header:
+three doors, named in its header:
   PHONE door: the two records share a phone number and have compatible last names, but different first names.
   EMAIL door: the two records do NOT share a phone. Their emails look related (same text before the @ at a
               different or typo'd domain, or the same domain with a one or two character difference) and
               their names are equal or compatible.
+  NAME door:  the two records have the exact same first and last name and nothing else in common that code
+              could match. The header says which type it is and how many contacts in the whole CRM carry
+              that exact full name.
 For each pair decide whether the two records are the SAME PERSON entered twice, or two different people
-(spouses, siblings, coworkers, a parent and child, an assistant), and give a similarity score from 0 to 1.
+(spouses, siblings, coworkers, a parent and child, an assistant, or two unrelated people who share a name),
+and give a similarity score from 0 to 1.
 
 Only four things are evidence: phone, email, first name, last name.
 
@@ -839,6 +1044,21 @@ Things that DO count against a match:
 
 A wrong merge cannot be undone, so on the EMAIL door be a notch stricter than on the PHONE door.
 
+NAME door scoring. Here the name is most of the evidence, so how common the name is matters most. Judge
+that yourself: "Ngozi Gabari" or "Bernardo Mazzucco" is distinctive; "Ashley Smith", "Jose Garcia",
+"Kevin Smith", "David Lee", "Maria Rodriguez" are common and two of them are often two people.
+  phone one digit off:  the same full name plus phone numbers one typo apart is strong on its own.
+          0.93+ unless the emails clearly belong to two different people.
+  both emails carry the name:  typically a work address and a personal one for the same person.
+          0.90+ when the name is distinctive and only these two contacts carry it. For a common name
+          stay at 0.80 or below even if only two contacts carry it.
+  one record is thin:  there is only the name to go on. 0.90+ only when the name is clearly distinctive
+          and only these two contacts carry it; otherwise 0.80 or below.
+  both emails show part of the name:  weaker than "carry the name". 0.90+ only for a distinctive name.
+Against a match on the NAME door: a Jr / Sr / II / III on one record, a middle initial or middle name that
+differs, or emails that point at two different people. Different owners, area codes, lead sources or
+create dates do not count against it.
+
 Answer with ONLY a JSON array, one object per pair, in the same order, no prose and no code fences:
 [{"pair": 1, "same_person": true, "confidence": 0.95, "reason": "one short sentence"}, ...]
 confidence is the 0 to 1 similarity score described above."""
@@ -867,7 +1087,10 @@ def claude_judge(pairs, batch_size=10):
         batch = pairs[i:i + batch_size]
         lines = []
         for n, p in enumerate(batch, 1):
-            if p['stage'] == 3:
+            if p['stage'] == 4:
+                lines.append(f"PAIR {n} (NAME door, {p['how']}; contacts in the whole CRM with this exact "
+                             f"full name: {p.get('name_count', '?')})")
+            elif p['stage'] == 3:
                 lines.append(f"PAIR {n} (EMAIL door, {p['how']}: {p['phone']})")
             else:
                 lines.append(f"PAIR {n} (PHONE door, shared number {p['phone']}, {p['how']})")
@@ -1035,6 +1258,8 @@ LOG_HEADER = ['Run', 'Status', 'Primary ID', 'Secondary ID', 'First Name', 'Matc
               'Primary Link', 'Secondary Link', 'Approve']
 SNAP_FIXED = ['Run', 'Record ID', 'Role', 'Pair', 'Deal IDs', 'Company IDs']   # Snapshot's first 6 columns; every property follows
 SHARED_HEADER = ['Run', 'Phone', 'Contact Count', 'Record IDs', 'Names']
+DELETE_HEADER = ['Run', 'Record ID', 'First Name', 'Last Name', 'Email', 'Created', 'Deals', 'Lead Status',
+                 'Why it is listed', 'Link']
 
 
 def append_chunked(ws, rows, size=500):
@@ -1172,6 +1397,7 @@ def main():
     log_ws = get_or_create_tab(sh, LOG_TAB, LOG_HEADER)
     snap_ws = get_or_create_tab(sh, SNAPSHOT_TAB, SNAP_FIXED)
     shared_ws = get_or_create_tab(sh, SHARED_TAB, SHARED_HEADER)
+    delete_ws = get_or_create_tab(sh, DELETE_TAB, DELETE_HEADER)
 
     # ---------------------------------------------------------------
     # STEP 2: Property definitions
@@ -1197,16 +1423,30 @@ def main():
     # ---------------------------------------------------------------
     contacts_by_id, cache_meta = load_contacts()
     contacts = list(contacts_by_id.values())
-    pairs, shared_lines = find_pairs(contacts)
+    pairs, shared_lines, deletions = find_pairs(contacts)
     s1 = sum(1 for p in pairs if p['stage'] == 1)
     s2 = sum(1 for p in pairs if p['stage'] == 2)
     s3 = sum(1 for p in pairs if p['stage'] == 3)
+    s4 = sum(1 for p in pairs if p['stage'] == 4)
+    s5 = sum(1 for p in pairs if p['stage'] == 5)
     print(f'{len(pairs)} candidate pairs: {s1} stage 1 (phone + exact name, code), '
-          f'{s2} stage 2 (phone + similar name, Claude), {s3} stage 3 (email door, Claude)')
+          f'{s2} stage 2 (phone + similar name, Claude), {s3} stage 3 (email door, Claude), '
+          f'{s4} stage 4 (name door, Claude), {s5} stage 5 (blank records, code)')
     if ONLY_IDS:
         # Testing: keep only pairs that touch one of the listed Record IDs.
         pairs = [p for p in pairs if p['primary']['id'] in ONLY_IDS or p['secondary']['id'] in ONLY_IDS]
         print(f'ONLY_IDS set ({len(ONLY_IDS)} ids): {len(pairs)} pairs kept')
+
+    # Possible Deletions tab: a current list, wiped and rewritten every run (not a log). Blank records
+    # with nothing to merge into, and system records. Nothing here is deleted by the script.
+    if not ONLY_IDS:
+        rows = [[RUN_ID, c['id'], c['first_raw'], c['last_raw'], c.get('email', ''), c['created'][:10], c['deals'],
+                 c['lead_status'], why, record_link(c['id'])]
+                for c, why in sorted(deletions, key=lambda x: (x[1], _to_int(x[0]['deals']), x[0]['last_raw']))]
+        delete_ws.clear()
+        delete_ws.append_row(DELETE_HEADER, value_input_option='RAW')
+        append_chunked(delete_ws, rows)
+        print(f'Wrote {len(rows)} rows to {DELETE_TAB}')
 
     # Shared Lines tab: one row per switchboard number, so a human can see what was skipped.
     if shared_lines:
@@ -1233,9 +1473,12 @@ def main():
     for p in pairs:
         if p['stage'] == 1:
             p['verdict'], p['confidence'], p['reason'], p['decided_by'] = 'yes', 1.0, 'exact first name + shared phone', 'code'
+        elif p['stage'] == 5:
+            p['verdict'], p['confidence'], p['decided_by'] = 'yes', 1.0, 'code'
+            p['reason'] = 'blank record (no email, no phone); only one contact with this exact name has contact info'
         else:
             p['decided_by'] = 'claude'
-    stage2 = [p for p in pairs if p['stage'] in (2, 3)]   # everything Claude judges
+    stage2 = [p for p in pairs if p['stage'] not in (1, 5)]   # everything Claude judges
     if stage2:
         verdicts = cache_meta.setdefault('verdicts', {})
         asked, reused = judge_with_memory(stage2, verdicts)
@@ -1457,7 +1700,7 @@ def main():
             continue
         log_rows.append([
             RUN_ID, p['status'], a['id'], b['id'],
-            a['first_raw'] if p['stage'] == 1 else f"{a['first_raw']} / {b['first_raw']}", p['phone'], p['how'],
+            a['first_raw'] if a['first'] == b['first'] else f"{a['first_raw']} / {b['first_raw']}", p['phone'], p['how'],
             p['decided_by'], p['confidence'], p['reason'],
             p['changes_text'], p['result'], p['new_id'], record_link(p['new_id']) if p['new_id'] else '',
             a['last_raw'], a['created'], a['deals'], a['lead_status'], a['contact_type'], a['lead_source'],
