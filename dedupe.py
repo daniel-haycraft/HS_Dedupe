@@ -143,7 +143,7 @@ MAX_CLAUDE_PAIRS = int(os.environ.get('MAX_CLAUDE_PAIRS', '3000') or 3000)
 NAME_MAX_SAME = int(os.environ.get('NAME_MAX_SAME', '2') or 0)      # name door guard, 0 = door off
 # Which name-door types are live. Remove one to switch it off. 'emails_partial' (both emails show only
 # part of the name, e.g. gina@flipbuddy.com / ginamielke4@gmail.com) is built but NOT on by default.
-NAME_TYPES = {'phone_typo', 'emails_named', 'thin'}
+NAME_TYPES = {'phone_typo', 'emails_named', 'thin','emails_partial'}
 APPROVAL_MODE = os.environ.get('APPROVAL_MODE', 'auto').strip().lower()
 if APPROVAL_MODE not in ('auto', 'sheet'):
     sys.exit(f"APPROVAL_MODE must be 'auto' or 'sheet', got {APPROVAL_MODE!r}")
